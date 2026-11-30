@@ -1,5 +1,5 @@
 {
-  "max_age_days": 3,
+  "max_age_days": 7,
   "max_messages_per_run": 10,
   "max_detail_fetches_per_run": 400,
 
@@ -14,6 +14,8 @@
 
   "title_other_stack": "\\bvue\\b|angular|python|node(\\.?js)?\\b|\\.net\\b|\\bc#|golang|\\bgo\\b|\\bphp\\b|ruby|rails|\\bios\\b|android|react native|flutter|devops|\\bsre\\b|data engineer|machine learning|\\bml\\b|\\bqa\\b|\\bsdet\\b|salesforce|\\bsap\\b|front[\\s-]?end|c\\+\\+|rust|scala|kotlin",
 
+  "java_title_without_spring": true,
+
   "adzuna": {
     "min_minutes_between_runs": 30,
     "queries": [
@@ -23,7 +25,7 @@
   },
 
   "mix": {
-    "pune_share": 0.85,
+    "pune_share": null,
     "window_days": 7,
     "remote_min_per_day": 1
   },
@@ -36,8 +38,11 @@
   ],
   "smartrecruiters": ["BoschGroup", "Endava", "Experian", "ServiceNow"],
 
+  "workday_pacing": {"seconds_between_requests": 1.0, "retries": 2, "max_seconds": 270},
+  "health": {"warn_after_hours": 24, "min_failed_runs": 4, "repeat_days": 7},
+
   "greenhouse": [
-    "pubmatic", "druva", "zscaler", "agoda", "rubrik", "newrelic", "thoughtworks",
+    "pubmatic", "druva", "zscaler", "agoda", "rubrik", "newrelic",
     "samsara", "gitlab", "coinbase", "affirm", "databricks", "grafanalabs", "canonical",
     "twilio", "stripe", "okta", "datadog", "fivetran", "toast", "monzo", "celonis", "okx",
     "dropbox", "airbnb", "launchdarkly", "neo4j", "netskope", "elastic", "bitwarden",

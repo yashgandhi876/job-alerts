@@ -30,6 +30,8 @@ ROOT = os.path.dirname(os.path.abspath(__file__))
 STATE_PATH = os.path.join(ROOT, "state", "seen.json")
 UA = {"User-Agent": "Mozilla/5.0 (personal job-alert script)", "Accept": "*/*"}
 NOW = time.time()
+STATE_VERSION = 2
+PARTIAL = []  # (source name, problem) for sources that returned some jobs but not all
 
 with open(os.path.join(ROOT, "config.json"), encoding="utf-8") as fh:
     CFG = json.load(fh)
@@ -56,6 +58,16 @@ EXTRAS = [
 YEARS = re.compile(
     r"(?<![\d.])(\d{1,2}(?:\.\d)?)\s*(?:\+|plus)?\s*(?:(?:-|–|—|to)\s*(\d{1,2}(?:\.\d)?)\s*\+?\s*)?"
     r"(?:years?|yrs?)\b", re.I
+)
+# Indian postings ask for "15 years full time education" (schooling); that is not experience.
+EDUCATION_YEARS = re.compile(
+    r"\b\d{1,2}\s*\+?\s*(?:years?|yrs?)(?:\(s\))?\s*(?:of\s+)?(?:regular\s+)?"
+    r"(?:full[\s-]*time\s+)?(?:formal\s+)?education", re.I
+)
+BARE_SPRING = re.compile(r"\bSpring\b(?!\s*(?:['’]?\d|semester|intern))")
+ONLY_ELSEWHERE = re.compile(
+    r"\b(?:US|USA|U\.S\.|UK|EU|EMEA|LATAM|Canada)\b[\s-]*(?:remote|only|based)"
+    r"|remote[\s,(:-]*(?:US|USA|U\.S\.|UK|EU|EMEA|LATAM|Canada)\b", re.I
 )
 REMOTE_WORD = re.compile(r"remote|anywhere|worldwide|global|work from home|\bwfh\b|distributed", re.I)
 GLOBAL_WORD = re.compile(r"worldwide|anywhere|global|\bworld\b|international", re.I)
@@ -343,13 +355,69 @@ def workday_days(label):
     return int(match.group(1)) if match else None
 
 
-def src_workday(spec, state, budget):
+class WorkdayTimeUp(Exception):
+    """The time set aside for Workday in this run is used up."""
+
+
+_workday_last = [0.0]
+
+
+def workday_call(fn, deadline, *args):
+    """One paced Workday request. Workday rate-limits by caller across all companies."""
+    cfg = CFG["workday_pacing"]
+    for attempt in range(cfg["retries"] + 1):
+        wait = max(0.0, _workday_last[0] + cfg["seconds_between_requests"] - time.time())
+        if deadline and time.time() + wait >= deadline:
+            raise WorkdayTimeUp("no time left this run, will be tried next run")
+        time.sleep(wait)
+        _workday_last[0] = time.time()
+        try:
+            return fn(*args)
+        except urllib.error.HTTPError as exc:
+            if exc.code != 429 or attempt == cfg["retries"]:
+                raise
+            try:
+                pause = float(exc.headers.get("Retry-After") or 0)
+            except ValueError:
+                pause = 0
+            exc.close()
+            pause = min(30, max(pause, 4 * 2 ** attempt))
+            if deadline and time.time() + pause >= deadline:
+                raise WorkdayTimeUp("rate limited until time ran out") from None
+            time.sleep(pause)
+
+
+def run_workday(state, budget):
+    """Visit Workday companies one at a time, starting from a different one each run, and
+    retry failures once. Returns (jobs, {name: problem})."""
+    specs = list(CFG.get("workday", []))
+    if not specs:
+        return [], {}
+    step = int(NOW // 600) * 5 % len(specs)
+    pending, out, failed = specs[step:] + specs[:step], [], {}
+    deadline = time.time() + CFG["workday_pacing"]["max_seconds"]
+    for _ in range(2):
+        again = []
+        for spec in pending:
+            name = f"workday/{spec}"
+            try:
+                out.extend(src_workday(spec, state, budget, deadline))
+                failed.pop(name, None)
+            except Exception as exc:
+                failed[name] = str(exc)
+                again.append(spec)
+        pending = again
+    return out, failed
+
+
+def src_workday(spec, state, budget, deadline=None):
     """spec: 'tenant/wdN/site|Display Name', e.g. 'mastercard/1/CorporateCareers|Mastercard'. Pune roles only."""
     spec, _, display = spec.partition("|")
+    full_spec = spec + (f"|{display}" if display else "")
     tenant, num, site = spec.split("/")
     host = f"https://{tenant}.wd{num}.myworkdayjobs.com"
     api_base = f"{host}/wday/cxs/{tenant}/{site}"
-    first = post_json(f"{api_base}/jobs", {"appliedFacets": {}, "limit": 20, "offset": 0, "searchText": "java"})
+    first = workday_call(post_json, deadline, f"{api_base}/jobs", {"appliedFacets": {}, "limit": 20, "offset": 0, "searchText": "java"})
 
     # Find this tenant's facet IDs for Pune (facet names differ between tenants).
     facets = {}
@@ -367,8 +435,14 @@ def src_workday(spec, state, budget):
 
     out, max_days = [], CFG["max_age_days"]
     for offset in range(0, 100, 20):
-        page = post_json(f"{api_base}/jobs",
-                         {"appliedFacets": facets, "limit": 20, "offset": offset, "searchText": "java"})
+        try:
+            page = workday_call(post_json, deadline, f"{api_base}/jobs",
+                                {"appliedFacets": facets, "limit": 20, "offset": offset, "searchText": "java"})
+        except Exception as exc:
+            if not out:
+                raise
+            PARTIAL.append((f"workday/{full_spec}", str(exc)))  # keep the jobs already read
+            return out
         postings = page.get("jobPostings", [])
         for item in postings:
             path, title = item.get("externalPath", ""), item.get("title", "")
@@ -382,7 +456,15 @@ def src_workday(spec, state, budget):
                 continue
             budget["left"] -= 1
             try:
-                info = get_json(f"{api_base}{path}").get("jobPostingInfo", {})
+                info = workday_call(get_json, deadline, f"{api_base}{path}").get("jobPostingInfo", {})
+            except urllib.error.HTTPError as exc:
+                if exc.code != 429:
+                    continue  # this one posting is gone
+                PARTIAL.append((f"workday/{full_spec}", str(exc)))
+                return out
+            except WorkdayTimeUp as exc:
+                PARTIAL.append((f"workday/{full_spec}", str(exc)))
+                return out
             except Exception:
                 continue
             posted = to_epoch(info.get("startDate")) or (NOW - (days or 0) * 86400)
@@ -426,7 +508,7 @@ def src_smartrecruiters(company, state, budget):
 def required_years(text):
     """Highest 'N years' figure in the posting, with the top of its range if given."""
     best = None
-    for match in YEARS.finditer(text):
+    for match in YEARS.finditer(EDUCATION_YEARS.sub(" ", text)):
         low = float(match.group(1))
         high = float(match.group(2)) if match.group(2) else None
         if low > 15 or (high is not None and high < low):
@@ -442,12 +524,17 @@ def evaluate(item):
         return False, "location"
     if not title_ok(item["title"]):
         return False, "title"
+    if item["where"].startswith("Remote") and ONLY_ELSEWHERE.search(item["title"]):
+        return False, "location"
     # A title that names another primary stack (and not Java) is not a Java role,
     # even if the description lists Java somewhere.
     if TITLE_OTHER_STACK.search(item["title"]) and not TITLE_JAVA.search(item["title"]):
         return False, "other-stack title"
     blob =item["title"] + " " + item["text"]
-    if not item["trusted_stack"] and not (JAVA.search(blob) and SPRING.search(blob)):
+    has_spring = bool(SPRING.search(blob) or BARE_SPRING.search(blob))
+    java_title = bool(TITLE_JAVA.search(item["title"])) and not TITLE_OTHER_STACK.search(item["title"])
+    spring_ok = has_spring or (CFG.get("java_title_without_spring") and java_title)
+    if not item["trusted_stack"] and not (JAVA.search(blob) and spring_ok):
         return False, "stack"
 
     exp = CFG["experience"]
@@ -468,7 +555,8 @@ def evaluate(item):
         # Lead/manager titles with no stated range usually want more than 5 years.
         return False, "lead/manager title, experience not stated"
 
-    stack = ["Java", "Spring Boot"] + [name for name, rx in EXTRAS if rx.search(blob)]
+    spring_label = "Spring Boot" if has_spring or item["trusted_stack"] else "Spring not stated"
+    stack = ["Java", spring_label] + [name for name, rx in EXTRAS if rx.search(blob)]
     exp_label = ""
     if years:
         exp_label = f"{years[0]:g}-{years[1]:g} yrs" if years[1] else f"{years[0]:g}+ yrs"
@@ -477,9 +565,38 @@ def evaluate(item):
     return True, {"stack": stack, "experience": exp_label}
 
 
+# Company career sites give every opening its own ID, so two openings there with the same
+# title are different jobs. Aggregators repost one job under many IDs, so they are not listed.
+OWN_IDS = {"Workday", "SmartRecruiters", "Greenhouse", "Lever", "Ashby"}
+
+
 def dedupe_key(item):
     norm = lambda s: re.sub(r"[^a-z0-9]+", "", s.lower())
     return f"key:{norm(item['company'])}|{norm(item['title'])}|{item['where']}"
+
+
+def opening(item):
+    """Identity of the opening. Workday lists one requisition several times as X, X-1, X-2."""
+    if item["source"] in OWN_IDS:
+        return re.sub(r"-\d{1,2}$", "", item["id"]) if item["source"] == "Workday" else item["id"]
+    return item["source"]
+
+
+def sent_key(item):
+    return f"{dedupe_key(item)}|{opening(item)}"
+
+
+def is_duplicate(item, sent_keys):
+    """True if this opening was sent before, or the same job was sent from another source."""
+    base = dedupe_key(item) + "|"
+    own = item["source"] in OWN_IDS
+    for key in sent_keys:
+        if not key.startswith(base):
+            continue
+        other = key[len(base):]
+        if other == opening(item) or not (own and other.startswith(item["source"] + ":")):
+            return True
+    return False
 
 
 def ago(posted):
@@ -579,6 +696,13 @@ def load_state():
         state = {}
     state.setdefault("seen", {})
     state.setdefault("meta", {})
+    if state["seen"] and state["meta"].get("version", 1) < STATE_VERSION:
+        # Version 1 hid jobs rejected by since-fixed filter bugs. Forget the rejections so they
+        # are checked again, and keep anything recorded in the same run as a sent alert.
+        sent_times = {v for k, v in state["seen"].items() if k.startswith("key:")}
+        state["seen"] = {k: v for k, v in state["seen"].items()
+                         if not k.startswith("key:") and v in sent_times}
+    state["meta"]["version"] = STATE_VERSION
     return state
 
 
@@ -606,20 +730,52 @@ def collect(state):
         ("Adzuna", lambda: src_adzuna(state)),
     ]
     for kind, fn in (("greenhouse", src_greenhouse), ("lever", src_lever), ("ashby", src_ashby),
-                     ("workday", src_workday), ("smartrecruiters", src_smartrecruiters)):
+                     ("smartrecruiters", src_smartrecruiters)):
         for board in CFG.get(kind, []):
             tasks.append((f"{kind}/{board}", lambda fn=fn, board=board: fn(board, state, budget)))
 
-    jobs, failed = [], []
+    jobs, failed = [], {}
+    PARTIAL.clear()
     with cf.ThreadPoolExecutor(max_workers=12) as pool:
+        workday = pool.submit(run_workday, state, budget)
         futures = {pool.submit(fn): name for name, fn in tasks}
         for future in cf.as_completed(futures):
             name = futures[future]
             try:
                 jobs.extend(future.result())
             except Exception as exc:
-                failed.append(f"{name}: {exc}")
-    return jobs, failed, len(tasks)
+                failed[name] = str(exc)
+        workday_jobs, workday_failed = workday.result()
+    jobs.extend(workday_jobs)
+    failed.update(workday_failed)
+    names = [name for name, _ in tasks] + [f"workday/{spec}" for spec in CFG.get("workday", [])]
+    for name, problem in PARTIAL:
+        print(f"source incomplete: {name}: {problem}", file=sys.stderr)
+    return jobs, failed, names
+
+
+def update_health(state, failed, names):
+    """Track how long each source has failed without a break; return a warning when due."""
+    cfg, old, health, due = CFG["health"], state["meta"].get("health", {}), {}, []
+    for name in names:
+        if name not in failed:
+            continue
+        entry = dict(old.get(name) or {"since": int(NOW), "runs": 0, "warned": 0})
+        # Stop counting once the threshold is reached so the state file settles.
+        entry["runs"] = min(entry["runs"] + 1, cfg["min_failed_runs"])
+        if (NOW - entry["since"] >= cfg["warn_after_hours"] * 3600
+                and entry["runs"] >= cfg["min_failed_runs"]
+                and NOW - entry["warned"] >= cfg["repeat_days"] * 86400):
+            due.append(name)
+        health[name] = entry
+    state["meta"]["health"] = health
+    if not due:
+        return None, []
+    lines = [f"⚠️ *{len(due)} job source(s) keep failing*"]
+    for name in due[:15]:
+        hours = int((NOW - health[name]["since"]) / 3600)
+        lines.append(f"• {name.rpartition('|')[2]}: {failed[name][:80]} ({hours}h)")
+    return "\n".join(lines), due
 
 
 def main():
@@ -638,13 +794,14 @@ def main():
         return 0
 
     state = load_state()
-    jobs, failed, source_count = collect(state)
+    jobs, failed, names = collect(state)
+    source_count = len(names)
     max_age = CFG["max_age_days"] * 86400
 
     queue, reasons = [], {}
+    sent_keys = {k for k in state["seen"] if k.startswith("key:")}
     for item in jobs:
-        key = dedupe_key(item)
-        if item["id"] in state["seen"] or key in state["seen"]:
+        if item["id"] in state["seen"] or is_duplicate(item, sent_keys):
             mark(state, item["id"])
             continue
         ok, info = evaluate(item)
@@ -656,7 +813,7 @@ def main():
                 print(f"  skip [{info}] {item['source']}: {item['title']} @ {item['company']}")
             mark(state, item["id"])
             continue
-        if any(dedupe_key(q[0]) == key for q in queue):
+        if is_duplicate(item, {sent_key(q[0]) for q in queue}):
             mark(state, item["id"])
             continue
         queue.append((item, info))
@@ -677,6 +834,8 @@ def main():
     def remote_allowed():
         """Keep remote at or under (1 - pune_share) of alerts over the window,
         but let a few through each day so remote never goes completely silent."""
+        if mix.get("pune_share") is None:  # no Pune/remote quota
+            return True
         if remote_today < mix["remote_min_per_day"]:
             return True
         total = counts["pune"] + counts["remote"] + 1
@@ -695,7 +854,7 @@ def main():
             held_remote += 1  # not marked seen, so it is reconsidered next run while still fresh
     counts["pune"] += sum(1 for p in plan if p[0]["where"] == "Pune")
 
-    sent = 0
+    sent, send_failed = 0, False
     for item, info in plan:
         message = format_message(item, info)
         if args.dry_run:
@@ -705,10 +864,11 @@ def main():
                 send_alert(message)
             except Exception as exc:
                 print(f"send failed, will retry next run: {exc}", file=sys.stderr)
+                send_failed = True
                 break
             time.sleep(2)
         state["seen"][item["id"]] = int(NOW)
-        state["seen"][dedupe_key(item)] = int(NOW)
+        state["seen"][sent_key(item)] = int(NOW)
         log.append([int(NOW), "pune" if item["where"] == "Pune" else "remote"])
         sent += 1
     state["meta"]["sent_log"] = log
@@ -721,12 +881,25 @@ def main():
           f"remote={sum(1 for e in log if e[1] == 'remote')}")
     if reasons:
         print("rejected (new only): " + ", ".join(f"{k}={v}" for k, v in sorted(reasons.items())))
-    for line in failed:
-        print(f"source failed: {line}", file=sys.stderr)
+    for name, problem in failed.items():
+        print(f"source failed: {name}: {problem}", file=sys.stderr)
+
+    warning, due = update_health(state, {**dict(PARTIAL), **failed}, names)
+    if warning and args.dry_run:
+        print("\n" + warning)
+    elif warning:
+        try:
+            send_alert(warning)
+            for name in due:
+                state["meta"]["health"][name]["warned"] = int(NOW)
+        except Exception as exc:
+            print(f"warning not sent: {exc}", file=sys.stderr)
+            send_failed = True
 
     if not args.dry_run:
         save_state(state)
-    return 0
+    # A red run makes GitHub email you when nothing can be delivered.
+    return 1 if send_failed else 0
 
 
 if __name__ == "__main__":
