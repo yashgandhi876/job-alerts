@@ -1,0 +1,75 @@
+{
+ "mastercard/1/CorporateCareers": {
+  "locations": [
+   "8eab563831bf10acbc722e4859721571"
+  ]
+ },
+ "citi/5/2": {
+  "locations": [
+   "6669335a15de016132cc1c2561004995"
+  ]
+ },
+ "db/3/DBWebsite": {
+  "Location": [
+   "b3df871f1f9d01ccaebc2b17a8409644",
+   "b3df871f1f9d014784a8771aa840824c"
+  ]
+ },
+ "accenture/103/AccentureCareers": {
+  "locations": [
+   "3666ef49a96a01d7329b6478cf007d5b",
+   "940562459a6f0146c84c633fc3000a28"
+  ]
+ },
+ "ntrs/1/northerntrust": {
+  "locations": [
+   "333f5ad2433c1000f78f820bceb80000"
+  ]
+ },
+ "fis/5/SearchJobs": {
+  "locations": [
+   "a2088ec533f41026992fbf03338faaad"
+  ]
+ },
+ "ptc/1/PTC": {
+  "locations": [
+   "7cd4266003a70107779fcecfdbc20000"
+  ]
+ },
+ "tiaa/1/Search": {
+  "locations": [
+   "0959caecc75501bbd878d7b3d300b046",
+   "0959caecc755018b988584b1d3002f40"
+  ]
+ },
+ "nvidia/5/NVIDIAExternalCareerSite": {
+  "locations": [
+   "91336993fab910af6d6fb0782884c1cb"
+  ]
+ },
+ "salesforce/12/External_Career_Site": {
+  "locations": [
+   "1038e944b1101012453acb52a3810000"
+  ]
+ },
+ "fiserv/5/EXT": {
+  "locations": [
+   "b404f68313e501bbeb185e24ce5e6902"
+  ]
+ },
+ "crowdstrike/5/crowdstrikecareers": {
+  "locations": [
+   "27086a67c2690187a11d682242018209"
+  ]
+ },
+ "workday/5/Workday": {
+  "locations": [
+   "91e43cc2ca1a01d1a4aa05e58d0e252b"
+  ]
+ },
+ "ssctech/1/SSCTechnologies": {
+  "locations": [
+   "b5aa81dc192f01fad602b6c6ce2337bc"
+  ]
+ }
+}

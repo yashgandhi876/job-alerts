@@ -38,7 +38,7 @@
   ],
   "smartrecruiters": ["BoschGroup", "Endava", "Experian", "ServiceNow"],
 
-  "workday_pacing": {"seconds_between_requests": 1.0, "retries": 2, "max_seconds": 270},
+  "workday_pacing": {"seconds_between_requests": 1.0, "retries": 1, "max_seconds": 270, "stop_after_blocked": 2},
   "health": {"warn_after_hours": 24, "min_failed_runs": 4, "repeat_days": 7},
 
   "greenhouse": [

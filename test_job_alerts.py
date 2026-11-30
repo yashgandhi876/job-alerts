@@ -64,7 +64,7 @@ class Dedupe(unittest.TestCase):
 
 class Workday(unittest.TestCase):
     def setUp(self):
-        pacing = {"seconds_between_requests": 0, "retries": 2, "max_seconds": 60}
+        pacing = {"seconds_between_requests": 0, "retries": 2, "max_seconds": 60, "stop_after_blocked": 2}
         for p in (mock.patch.dict(J.CFG, {"workday_pacing": pacing, "workday": ["a/1/s|A", "b/1/s|B"]}),
                   mock.patch.object(J.time, "sleep")):
             p.start()
@@ -93,6 +93,26 @@ class Workday(unittest.TestCase):
         with mock.patch.object(J, "src_workday", src):
             out, failed = J.run_workday({"seen": {}}, {"left": 9})
         self.assertEqual((len(out), list(failed)), (1, ["workday/a/1/s|A"]))
+
+    def test_stops_asking_when_blocked(self):
+        calls = []
+
+        def src(spec, *_):
+            calls.append(spec)
+            raise http_error(429)
+        with mock.patch.dict(J.CFG, {"workday": [f"{c}/1/s|{c}" for c in "abcde"]}), \
+                mock.patch.object(J, "src_workday", src):
+            out, failed = J.run_workday({"seen": {}}, {"left": 9})
+        self.assertEqual((len(calls), len(failed)), (2, 5))
+
+    def test_stale_saved_location_is_looked_up_again(self):
+        spec = "mastercard/1/CorporateCareers|MC"
+        facet = {"facetParameter": "loc", "values": [{"descriptor": "Pune", "id": "new"}]}
+        post = {"externalPath": "/job/J_1", "title": "Java Developer", "postedOn": "Posted Today"}
+        pages = [{"jobPostings": []}, {"facets": [facet]}, {"jobPostings": [post]}]
+        with mock.patch.object(J, "post_json", side_effect=pages), \
+                mock.patch.object(J, "get_json", return_value={"jobPostingInfo": {}}):
+            self.assertEqual(len(J.src_workday(spec, {"seen": {}}, {"left": 9}, time.time() + 60)), 1)
 
     def test_blocked_midway_keeps_jobs_already_read(self):
         facet = {"facetParameter": "loc", "values": [{"descriptor": "Pune", "id": "1"}]}

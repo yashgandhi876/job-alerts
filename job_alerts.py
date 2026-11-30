@@ -30,6 +30,7 @@ ROOT = os.path.dirname(os.path.abspath(__file__))
 STATE_PATH = os.path.join(ROOT, "state", "seen.json")
 UA = {"User-Agent": "Mozilla/5.0 (personal job-alert script)", "Accept": "*/*"}
 NOW = time.time()
+FACETS_PATH = os.path.join(ROOT, "workday_facets.json")
 STATE_VERSION = 2
 PARTIAL = []  # (source name, problem) for sources that returned some jobs but not all
 
@@ -360,6 +361,7 @@ class WorkdayTimeUp(Exception):
 
 
 _workday_last = [0.0]
+WORKDAY_STATS = {"requests": 0, "blocked": 0}
 
 
 def workday_call(fn, deadline, *args):
@@ -371,9 +373,12 @@ def workday_call(fn, deadline, *args):
             raise WorkdayTimeUp("no time left this run, will be tried next run")
         time.sleep(wait)
         _workday_last[0] = time.time()
+        WORKDAY_STATS["requests"] += 1
         try:
             return fn(*args)
         except urllib.error.HTTPError as exc:
+            if exc.code == 429:
+                WORKDAY_STATS["blocked"] += 1
             if exc.code != 429 or attempt == cfg["retries"]:
                 raise
             try:
@@ -388,35 +393,37 @@ def workday_call(fn, deadline, *args):
 
 
 def run_workday(state, budget):
-    """Visit Workday companies one at a time, starting from a different one each run, and
-    retry failures once. Returns (jobs, {name: problem})."""
+    """Visit Workday companies one at a time, starting from a different one each run.
+    Returns (jobs, {name: problem})."""
     specs = list(CFG.get("workday", []))
     if not specs:
         return [], {}
     step = int(NOW // 600) * 5 % len(specs)
-    pending, out, failed = specs[step:] + specs[:step], [], {}
+    out, failed = [], {}
     deadline = time.time() + CFG["workday_pacing"]["max_seconds"]
-    for _ in range(2):
-        again = []
-        for spec in pending:
-            name = f"workday/{spec}"
-            try:
-                out.extend(src_workday(spec, state, budget, deadline))
-                failed.pop(name, None)
-            except Exception as exc:
-                failed[name] = str(exc)
-                again.append(spec)
-        pending = again
+    blocked_in_a_row = 0
+    for spec in specs[step:] + specs[:step]:
+        name = f"workday/{spec}"
+        if blocked_in_a_row >= CFG["workday_pacing"]["stop_after_blocked"]:
+            # Asking more while blocked only prolongs it; the next run starts elsewhere.
+            failed[name] = "skipped, Workday is rate-limiting this run"
+            continue
+        partial_before = len(PARTIAL)
+        blocked = False
+        try:
+            out.extend(src_workday(spec, state, budget, deadline))
+            blocked = len(PARTIAL) > partial_before
+        except Exception as exc:
+            failed[name] = str(exc)
+            blocked = isinstance(exc, WorkdayTimeUp) or getattr(exc, "code", None) == 429
+        blocked_in_a_row = blocked_in_a_row + 1 if blocked else 0
+    print(f"workday: {WORKDAY_STATS['requests']} requests, {WORKDAY_STATS['blocked']} rate-limited, "
+          f"{len(specs) - len(failed)}/{len(specs)} companies reached, started at {specs[step].rpartition('|')[2]}")
     return out, failed
 
 
-def src_workday(spec, state, budget, deadline=None):
-    """spec: 'tenant/wdN/site|Display Name', e.g. 'mastercard/1/CorporateCareers|Mastercard'. Pune roles only."""
-    spec, _, display = spec.partition("|")
-    full_spec = spec + (f"|{display}" if display else "")
-    tenant, num, site = spec.split("/")
-    host = f"https://{tenant}.wd{num}.myworkdayjobs.com"
-    api_base = f"{host}/wday/cxs/{tenant}/{site}"
+def workday_facets(api_base, deadline):
+    """Find the location filter IDs this company uses for Pune."""
     first = workday_call(post_json, deadline, f"{api_base}/jobs", {"appliedFacets": {}, "limit": 20, "offset": 0, "searchText": "java"})
 
     # Find this tenant's facet IDs for Pune (facet names differ between tenants).
@@ -430,6 +437,21 @@ def src_workday(spec, state, budget, deadline=None):
             if value.get("values"):
                 # A nested group carries its own facetParameter (e.g. locationMainGroup -> locations).
                 stack.append(dict(value, facetParameter=value.get("facetParameter") or facet.get("facetParameter")))
+    return facets
+
+
+def src_workday(spec, state, budget, deadline=None):
+    """spec: 'tenant/wdN/site|Display Name', e.g. 'mastercard/1/CorporateCareers|Mastercard'. Pune roles only."""
+    spec, _, display = spec.partition("|")
+    full_spec = spec + (f"|{display}" if display else "")
+    tenant, num, site = spec.split("/")
+    host = f"https://{tenant}.wd{num}.myworkdayjobs.com"
+    api_base = f"{host}/wday/cxs/{tenant}/{site}"
+    with open(FACETS_PATH, encoding="utf-8") as fh:
+        facets = json.load(fh).get(f"{tenant}/{num}/{site}")
+    cached = bool(facets)
+    if not cached:
+        facets = workday_facets(api_base, deadline)
     if not facets:
         return []
 
@@ -444,6 +466,14 @@ def src_workday(spec, state, budget, deadline=None):
             PARTIAL.append((f"workday/{full_spec}", str(exc)))  # keep the jobs already read
             return out
         postings = page.get("jobPostings", [])
+        if cached and offset == 0 and not postings:
+            # No results can also mean the saved location IDs went stale, so look them up again.
+            fresh = workday_facets(api_base, deadline)
+            if fresh and fresh != facets:
+                facets = fresh
+                page = workday_call(post_json, deadline, f"{api_base}/jobs",
+                                    {"appliedFacets": facets, "limit": 20, "offset": 0, "searchText": "java"})
+                postings = page.get("jobPostings", [])
         for item in postings:
             path, title = item.get("externalPath", ""), item.get("title", "")
             jid = f"Workday:{tenant}{path}"
