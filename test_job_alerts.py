@@ -151,7 +151,7 @@ class State(unittest.TestCase):
 
 class Health(unittest.TestCase):
     def test_partly_blocked_source_counts_as_failing(self):
-        def collect(state):
+        def collect(state, *_):
             J.PARTIAL.append(("workday/x", "429"))
             return [], {}, ["workday/x"]
         with mock.patch.object(J, "load_state", return_value={"seen": {}, "meta": {}}), \
@@ -159,6 +159,50 @@ class Health(unittest.TestCase):
                 mock.patch.object(J, "save_state") as save, mock.patch("sys.argv", ["x"]):
             self.assertEqual(J.main(), 0)
         self.assertIn("workday/x", save.call_args[0][0]["meta"]["health"])
+
+
+class Split(unittest.TestCase):
+    def setUp(self):
+        for p in (mock.patch.dict(J.WORKDAY_STATS, {"stopped": False}),
+                  mock.patch.object(J, "src_remoteok", return_value=[])):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_only_workday_touches_nothing_else(self):
+        with mock.patch.object(J, "run_workday", return_value=([], {})), \
+                mock.patch.object(J, "get_json", side_effect=AssertionError("network")):
+            _, failed, names = J.collect({"seen": {}, "meta": {}}, use_others=False)
+        self.assertFalse(failed)
+        self.assertTrue(names and all(n.startswith("workday/") for n in names))
+
+    def test_skip_workday(self):
+        boards = {k: [] for k in ("greenhouse", "lever", "ashby", "smartrecruiters")}
+        with mock.patch.dict(J.CFG, boards), mock.patch.object(J, "run_workday") as wd, \
+                mock.patch.object(J, "http_get", side_effect=OSError):
+            _, _, names = J.collect({"seen": {}, "meta": {}}, use_workday=False)
+        wd.assert_not_called()
+        self.assertFalse([n for n in names if n.startswith("workday/")])
+
+    def test_pause_grows_caps_and_resets(self):
+        state = {"seen": {}, "meta": {}}
+        J.WORKDAY_STATS["stopped"] = True
+        got = []
+        for _ in range(6):
+            J.update_workday_pause(state)
+            got.append(state["meta"]["workday_pause"]["minutes"])
+        self.assertEqual(got, [30, 60, 120, 240, 360, 360])
+        with mock.patch.object(J, "run_workday") as wd:
+            J.collect(state, use_others=False)
+        wd.assert_not_called()
+        J.WORKDAY_STATS["stopped"] = False
+        J.update_workday_pause(state)
+        self.assertFalse(J.workday_paused(state))
+
+    def test_pause_does_not_reset_failure_clock(self):
+        name = "workday/" + J.CFG["workday"][0]
+        state = {"meta": {"health": {name: {"since": 1, "runs": 2, "warned": 0}}}}
+        J.update_health(state, {}, [])
+        self.assertIn(name, state["meta"]["health"])
 
 
 if __name__ == "__main__":

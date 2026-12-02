@@ -68,6 +68,24 @@ GitHub's own schedule fires only every few hours, so a free scheduler starts the
 3. Turn on its failure notifications. A successful call returns a 2xx status, and a new run
    appears in the Actions tab.
 
+## Workday on your Mac
+
+Workday rate-limits GitHub's servers unpredictably, so GitHub checks everything else and
+this Mac checks Workday, every 10 minutes while it is awake and online. A missed stretch
+is caught up on wake (jobs stay eligible for `max_age_days`). It backs off for 30 minutes to
+6 hours if Workday ever limits it.
+
+```bash
+python3 mac_job.py install
+```
+
+It asks for the Telegram bot token (hidden, kept in your Keychain), finds your chat, then starts
+the job. Other commands: `status`, `test` (check now, send nothing), `uninstall`.
+Files are copied to `~/Library/Application Support/job-alerts` because macOS stops background
+jobs reading Downloads. Run `install` again after editing `config.json` or the code.
+
+The two jobs keep separate records, so a job on both Workday and Adzuna can arrive twice.
+
 ## Pune vs remote mix
 
 `pune_share: null` sends everything, Pune first. Set it to e.g. `0.85` to keep remote alerts

@@ -27,7 +27,7 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
-STATE_PATH = os.path.join(ROOT, "state", "seen.json")
+STATE_PATH = os.environ.get("JOB_ALERTS_STATE") or os.path.join(ROOT, "state", "seen.json")
 UA = {"User-Agent": "Mozilla/5.0 (personal job-alert script)", "Accept": "*/*"}
 NOW = time.time()
 FACETS_PATH = os.path.join(ROOT, "workday_facets.json")
@@ -361,7 +361,7 @@ class WorkdayTimeUp(Exception):
 
 
 _workday_last = [0.0]
-WORKDAY_STATS = {"requests": 0, "blocked": 0}
+WORKDAY_STATS = {"requests": 0, "blocked": 0, "stopped": False}
 
 
 def workday_call(fn, deadline, *args):
@@ -392,6 +392,24 @@ def workday_call(fn, deadline, *args):
             time.sleep(pause)
 
 
+def workday_paused(state):
+    until = state["meta"].get("workday_pause", {}).get("until", 0)
+    if NOW >= until:
+        return False
+    print(f"workday: paused for another {int((until - NOW) / 60) + 1} min after being rate-limited")
+    return True
+
+
+def update_workday_pause(state):
+    """After a rate-limited run, wait 30 min, then 1 h, 2 h ... up to 6 h. A clean run resets it."""
+    if not WORKDAY_STATS["stopped"]:
+        state["meta"].pop("workday_pause", None)
+        return
+    last = state["meta"].get("workday_pause", {}).get("minutes", 0)
+    minutes = min(360, last * 2 or 30)
+    state["meta"]["workday_pause"] = {"until": int(NOW + minutes * 60), "minutes": minutes}
+
+
 def run_workday(state, budget):
     """Visit Workday companies one at a time, starting from a different one each run.
     Returns (jobs, {name: problem})."""
@@ -417,6 +435,8 @@ def run_workday(state, budget):
             failed[name] = str(exc)
             blocked = isinstance(exc, WorkdayTimeUp) or getattr(exc, "code", None) == 429
         blocked_in_a_row = blocked_in_a_row + 1 if blocked else 0
+        if blocked_in_a_row >= CFG["workday_pacing"]["stop_after_blocked"]:
+            WORKDAY_STATS["stopped"] = True
     print(f"workday: {WORKDAY_STATS['requests']} requests, {WORKDAY_STATS['blocked']} rate-limited, "
           f"{len(specs) - len(failed)}/{len(specs)} companies reached, started at {specs[step].rpartition('|')[2]}")
     return out, failed
@@ -740,9 +760,11 @@ def save_state(state):
     cutoff = NOW - 45 * 86400
     state["seen"] = {k: v for k, v in sorted(state["seen"].items()) if v >= cutoff}
     os.makedirs(os.path.dirname(STATE_PATH), exist_ok=True)
-    with open(STATE_PATH, "w", encoding="utf-8") as fh:
+    temp = STATE_PATH + ".tmp"  # a Mac going to sleep mid-write must not corrupt the file
+    with open(temp, "w", encoding="utf-8") as fh:
         json.dump(state, fh, indent=0, sort_keys=True)
         fh.write("\n")
+    os.replace(temp, STATE_PATH)
 
 
 def mark(state, key):
@@ -752,7 +774,7 @@ def mark(state, key):
 
 
 # ---------------------------------------------------------------- main
-def collect(state):
+def collect(state, use_workday=True, use_others=True):
     budget = {"left": CFG["max_detail_fetches_per_run"]}
     tasks = [
         ("RemoteOK", src_remoteok), ("Remotive", src_remotive), ("Jobicy", src_jobicy),
@@ -764,10 +786,13 @@ def collect(state):
         for board in CFG.get(kind, []):
             tasks.append((f"{kind}/{board}", lambda fn=fn, board=board: fn(board, state, budget)))
 
+    if not use_others:
+        tasks = []
+    specs = CFG.get("workday", []) if use_workday and not workday_paused(state) else []
     jobs, failed = [], {}
     PARTIAL.clear()
     with cf.ThreadPoolExecutor(max_workers=12) as pool:
-        workday = pool.submit(run_workday, state, budget)
+        workday = pool.submit(run_workday, state, budget) if specs else None
         futures = {pool.submit(fn): name for name, fn in tasks}
         for future in cf.as_completed(futures):
             name = futures[future]
@@ -775,20 +800,29 @@ def collect(state):
                 jobs.extend(future.result())
             except Exception as exc:
                 failed[name] = str(exc)
-        workday_jobs, workday_failed = workday.result()
+        workday_jobs, workday_failed = workday.result() if workday else ([], {})
     jobs.extend(workday_jobs)
     failed.update(workday_failed)
-    names = [name for name, _ in tasks] + [f"workday/{spec}" for spec in CFG.get("workday", [])]
+    if specs:
+        update_workday_pause(state)
+    names = [name for name, _ in tasks] + [f"workday/{spec}" for spec in specs]
     for name, problem in PARTIAL:
         print(f"source incomplete: {name}: {problem}", file=sys.stderr)
     return jobs, failed, names
 
 
+def known_sources():
+    boards = {f"{kind}/{b}" for kind in ("greenhouse", "lever", "ashby", "smartrecruiters", "workday")
+              for b in CFG.get(kind, [])}
+    return boards | {"RemoteOK", "Remotive", "Jobicy", "Himalayas", "WeWorkRemotely", "Adzuna"}
+
+
 def update_health(state, failed, names):
     """Track how long each source has failed without a break; return a warning when due."""
-    cfg, old, health, due = CFG["health"], state["meta"].get("health", {}), {}, []
+    cfg, old, health, due = CFG["health"], dict(state["meta"].get("health", {})), {}, []
     for name in names:
         if name not in failed:
+            old.pop(name, None)
             continue
         entry = dict(old.get(name) or {"since": int(NOW), "runs": 0, "warned": 0})
         # Stop counting once the threshold is reached so the state file settles.
@@ -798,7 +832,8 @@ def update_health(state, failed, names):
                 and NOW - entry["warned"] >= cfg["repeat_days"] * 86400):
             due.append(name)
         health[name] = entry
-    state["meta"]["health"] = health
+    unchecked = {k: v for k, v in old.items() if k not in names and k in known_sources()}
+    state["meta"]["health"] = {**unchecked, **health}
     if not due:
         return None, []
     lines = [f"⚠️ *{len(due)} job source(s) keep failing*"]
@@ -814,6 +849,9 @@ def main():
     parser.add_argument("--test-message", action="store_true", help="send one test WhatsApp message and exit")
     parser.add_argument("--verbose", action="store_true", help="show why each new job was rejected")
     parser.add_argument("--max-age-days", type=float, help="override max_age_days from config.json")
+    which = parser.add_mutually_exclusive_group()
+    which.add_argument("--only-workday", action="store_true", help="check only Workday (the Mac job)")
+    which.add_argument("--skip-workday", action="store_true", help="check everything else (the GitHub job)")
     args = parser.parse_args()
     if args.max_age_days:
         CFG["max_age_days"] = args.max_age_days
@@ -824,7 +862,7 @@ def main():
         return 0
 
     state = load_state()
-    jobs, failed, names = collect(state)
+    jobs, failed, names = collect(state, not args.skip_workday, not args.only_workday)
     source_count = len(names)
     max_age = CFG["max_age_days"] * 86400
 

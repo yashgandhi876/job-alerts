@@ -47,7 +47,8 @@ jobs:
 
       - name: Check for new jobs
         if: ${{ !inputs.test_message }}
-        run: python3 job_alerts.py ${{ inputs.dry_run && '--dry-run' || '' }}
+        # Workday rate-limits GitHub's servers, so the Mac job (mac_job.py) covers it.
+        run: python3 job_alerts.py --skip-workday ${{ inputs.dry_run && '--dry-run' || '' }}
 
       - name: Save which jobs were already sent
         if: ${{ !cancelled() && !inputs.test_message && !inputs.dry_run }}
