@@ -51,14 +51,23 @@ def ask_telegram():
     token = getpass.getpass("Paste your Telegram bot token from @BotFather (hidden): ").strip()
     if not re.fullmatch(r"\d+:[A-Za-z0-9_-]+", token):
         sys.exit("That does not look like a bot token. Nothing was changed.")
-    me = api(token, "getMe")
+    try:
+        me = api(token, "getMe")
+    except OSError as exc:
+        sys.exit(f"Could not reach Telegram ({exc}). Check your connection and run install again.")
     if not me.get("ok"):
         sys.exit(f"Telegram rejected that token: {me.get('description', me)}")
     print(f"Token OK. Now send any message to @{me['result']['username']} in Telegram (waiting 3 minutes)...")
     offset, deadline = None, time.time() + 180
     while time.time() < deadline:
         params = {"timeout": 25, **({"offset": offset} if offset else {})}
-        for update in api(token, "getUpdates", **params).get("result", []):
+        try:
+            updates = api(token, "getUpdates", **params).get("result", [])
+        except OSError as exc:  # a dropped connection while waiting is normal; try again
+            print(f"  connection to Telegram dropped ({exc.__class__.__name__}), retrying...")
+            time.sleep(3)
+            continue
+        for update in updates:
             offset = update["update_id"] + 1
             chat = (update.get("message") or {}).get("chat", {})
             if chat.get("type") != "private":
